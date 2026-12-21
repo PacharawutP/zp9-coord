@@ -1,10 +1,20 @@
 # zp9-coord
 
+[![CI](https://github.com/PacharawutP/zp9-coord/actions/workflows/ci.yml/badge.svg)](https://github.com/PacharawutP/zp9-coord/actions/workflows/ci.yml) [![MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **A local task and resource coordinator for human and agent teams on Linux.**
 
 Two coding sessions can accidentally claim the same work or act on an old handoff. zp9-coord gives them a shared place to claim a task, record a checkpoint, and hand off coordination. It keeps state in SQLite and communicates through a Unix-domain socket. No model API, hosted service, database server, or pip dependencies are required.
 
-This is the first open-source release candidate (v0.1.0) of zp9-coord. It is not an MCP server, a remote execution service, or a substitute for operating-system and repository permissions.
+This is the first open-source version (v0.1.0) of zp9-coord. It is not an MCP server, a remote execution service, or a substitute for operating-system and repository permissions.
+
+## See it in action
+
+![A real isolated CLI demo: accepted claim, competing claim rejected, baton handoff and stale epoch rejected](docs/demo.png)
+
+[Watch the demo video](docs/demo.mp4) · [Quick start](docs/QUICKSTART.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](docs/ROADMAP.md)
+
+Run the same synthetic example with `python3 -I -B examples/demo.py` from a source checkout. It does not touch existing state.
 
 ## Install
 
@@ -55,6 +65,10 @@ A lease is expired at its expiry timestamp, not after the next claim. Task updat
 If the local socket is unavailable, the CLI returns a structured error with a nonzero exit code and does not fall back to opening SQLite. After a connection failure during an update, inspect current state before retrying: the service might have accepted the operation before delivery of the response failed.
 
 Run `python3 -I -B test_regressions.py` from the source checkout to check lease boundaries and CLI socket handling. The installed-copy self-test above covers the normal local workflow.
+
+## Community
+
+Report reproducible bugs or suggest features via [Issues](https://github.com/PacharawutP/zp9-coord/issues). Contributions are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md) and the [roadmap](docs/ROADMAP.md).
 
 ## Licensing
 
