@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""zp9-coord — Fail-Closed Unix-Socket CLI Client for zp9-coord.service.
+
+Never opens coordination.db directly. If zp9-coord.service is unreachable,
+fails closed with exit code 3 (SERVICE_UNAVAILABLE).
+"""
+import argparse
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+DEFAULT_SOCK = os.path.expanduser("~/.local/state/zp9-coord/coord.sock")
+DAEMON_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)), "zp9_coord_daemon.py")
+
+
+def send_rpc(sock_path: str, cmd: str, args_dict: dict) -> dict:
+    unavailable = {"ok": False, "error": "SERVICE_UNAVAILABLE",
+                   "message": "Cannot confirm service response; check status before retrying."}
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(12.0)
+            s.connect(sock_path)
+            _, uid, _ = struct.unpack("iII", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                        struct.calcsize("iII")))
+            if uid != os.geteuid():
+                return unavailable
+            payload = (json.dumps({"cmd": cmd, "args": args_dict}, ensure_ascii=False) + "\n").encode("utf-8")
+            s.sendall(payload)
+            chunks = []
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b"\n" in chunk:
+                    break
+            reply = json.loads(b"".join(chunks).decode("utf-8"))
+            if not isinstance(reply, dict) or not isinstance(reply.get("ok"), bool):
+                return unavailable
+            return reply
+    except (OSError, ValueError, struct.error, RecursionError):
+        # Includes AF_UNIX creation denied, vanished socket, timeout, invalid peer
+        # credentials, and an incomplete/invalid reply; never leak the socket path.
+        # A request may already have been applied. Never replay it automatically.
+        return unavailable
+
+
+
+def cmd_self_test(cli_path: str, daemon_path: str) -> None:
+    if not __debug__:
+        raise SystemExit("self-test requires assertions enabled")
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="zp9_coord_sock_test_") as td:
+        db = os.path.join(td, "coordination.db")
+        sdir = os.path.join(td, "exports")
+        sock = os.path.join(td, "coord.sock")
+        dead_sock = os.path.join(td, "missing.sock")
+
+        # 0. Fail-Closed test before daemon starts
+        p_dead = subprocess.run([sys.executable, "-I", "-B", cli_path, "--socket", dead_sock, "status"], capture_output=True, text=True, timeout=10)
+        j_dead = json.loads(p_dead.stdout.strip())
+        assert p_dead.returncode == 3 and j_dead.get("error") == "SERVICE_UNAVAILABLE", (p_dead.returncode, j_dead)
+        results["fail_closed"] = {"pass": True, "exit_code": p_dead.returncode, "error": j_dead["error"]}
+
+        # Start isolated temporary daemon
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-B", daemon_path, "--state-dir", td],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            for _ in range(40):
+                if os.path.exists(sock):
+                    break
+                time.sleep(0.1)
+            assert os.path.exists(sock), "Temp daemon socket did not appear"
+
+            base = [sys.executable, "-I", "-B", cli_path, "--socket", sock]
+
+            def run_cli(*cli_args):
+                p = subprocess.run(base + list(cli_args), capture_output=True, text=True, timeout=15)
+                return p.returncode, json.loads(p.stdout.strip())
+
+            # 1. Concurrent Lock (2 parallel CLI processes hitting Unix socket)
+            p1 = subprocess.Popen(base + ["lock-acquire", "--key", "task:example", "--type", "task", "--actor", "builder", "--lease", "60"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            p2 = subprocess.Popen(base + ["lock-acquire", "--key", "task:example", "--type", "task", "--actor", "reviewer", "--lease", "60"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            o1, _ = p1.communicate(timeout=15)
+            o2, _ = p2.communicate(timeout=15)
+            j1, j2 = json.loads(o1.strip()), json.loads(o2.strip())
+            winners = [x for x in (j1, j2) if x["ok"]]
+            losers = [x for x in (j1, j2) if not x["ok"] and x.get("error") == "LOCK_HELD"]
+            assert len(winners) == 1 and len(losers) == 1, (j1, j2)
+            results["concurrent_lock"] = {"pass": True, "winner": winners[0]["owner"], "rejected": losers[0]["error"]}
+
+            # 2. Stale Epoch & Quota Handoff
+            rc, r = run_cli("task-upsert", "--id", "example-1", "--project", "example", "--title", "Shared WS", "--status", "IN_PROGRESS", "--actor", "lead", "--epoch", "1", "--owner", "worker-a")
+            assert rc == 0
+            rc, r = run_cli("checkpoint", "--id", "example-1", "--actor", "worker-a", "--text", "Step 2/3 complete")
+            assert rc == 0
+            rc, r = run_cli("baton-take", "--actor", "worker-a", "--expect-epoch", "1", "--note", "Quota handoff")
+            assert rc == 0 and r["epoch"] == 2
+            rc_stale, r_stale = run_cli("task-upsert", "--id", "example-1", "--project", "example", "--title", "Stale", "--status", "DONE", "--actor", "lead", "--epoch", "1", "--owner", "worker-a", "--qa", "reviewer")
+            assert rc_stale == 2 and r_stale["error"] == "STALE_EPOCH", r_stale
+            results["stale_epoch_and_handoff"] = {"pass": True, "new_epoch": 2, "stale_rejected": r_stale["error"]}
+
+            # 3. DUAL_ROLE + Return Baton
+            rc_bad, r_bad = run_cli("agent-set", "--agent", "worker-a", "--role", "coordinator + Engineer", "--availability", "DUAL_ROLE", "--actor", "worker-a")
+            assert rc_bad == 2 and r_bad["error"] == "DUAL_ROLE_TASK_ID_REQUIRED", r_bad
+            rc_ok, r_ok = run_cli("agent-set", "--agent", "worker-a", "--role", "coordinator + Engineer", "--availability", "DUAL_ROLE", "--task", "example-1", "--dual-task", "example-1", "--actor", "worker-a")
+            assert rc_ok == 0 and r_ok["dual_role_task_id"] == "example-1" and r_ok["reset_eta"] == "UNKNOWN", r_ok
+            rc_ret, r_ret = run_cli("baton-take", "--actor", "lead", "--expect-epoch", "2", "--note", "Returned to Primary coordinator")
+            assert rc_ret == 0 and r_ret["epoch"] == 3
+            results["dual_role_and_return"] = {"pass": True, "missing_task_rejected": r_bad["error"], "returned_epoch": 3}
+
+            # 4. Lease Expiry Recovery
+            rc, r = run_cli("lock-acquire", "--key", "resource:example", "--type", "resource", "--actor", "builder-a", "--lease", "1")
+            assert rc == 0
+            time.sleep(1.3)
+            rc, r = run_cli("lock-acquire", "--key", "resource:example", "--type", "resource", "--actor", "reviewer", "--lease", "60")
+            assert rc == 0 and r["reclaimed_expired"] is True, r
+            results["lease_expiry_recovery"] = {"pass": True, "reclaimed_by": "reviewer"}
+
+            # 5. Independent QA Enforcement
+            rc_self, r_self = run_cli("task-upsert", "--id", "example-1", "--project", "example", "--title", "Shared WS", "--status", "DONE", "--actor", "lead", "--epoch", "3", "--owner", "worker-a", "--qa", "worker-a")
+            assert rc_self == 2 and r_self["error"] == "INDEPENDENT_QA_REQUIRED", r_self
+            rc_qa, r_qa = run_cli("task-upsert", "--id", "example-1", "--project", "example", "--title", "Shared WS", "--status", "DONE", "--actor", "lead", "--epoch", "3", "--owner", "worker-a", "--qa", "reviewer")
+            assert rc_qa == 0 and r_qa["ok"], r_qa
+            results["independent_qa"] = {"pass": True, "self_qa_rejected": r_self["error"], "verified_by": "reviewer"}
+
+            # 6. Auto-Exports & DB File Mode Check
+            db_mode = oct(os.stat(db).st_mode & 0o777)
+            dir_mode = oct(os.stat(os.path.dirname(db)).st_mode & 0o777)
+            assert db_mode == "0o600" and dir_mode == "0o700", (dir_mode, db_mode)
+            for rel in ("TEAM_STATUS.md", "coordination/ACTIVE_PM.json", "coordination/LOCKS.json", "coordination/TEAM_STATUS.json", "coordination/AUDIT_TAIL.json"):
+                assert os.path.isfile(os.path.join(sdir, rel)), rel
+            results["db_isolation_and_exports"] = {"pass": True, "dir_mode": dir_mode, "db_mode": db_mode}
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+
+    print(json.dumps({"ok": True, "self_test": "ALL_PASSED", "results": results}, ensure_ascii=False))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="zp9-coord")
+    ap.add_argument("--socket", default=DEFAULT_SOCK)
+    ap.add_argument("--daemon-bin", default=DAEMON_BIN)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("init")
+    sub.add_parser("status")
+    sub.add_parser("export")
+    sub.add_parser("self-test")
+
+    p = sub.add_parser("baton-take")
+    p.add_argument("--actor", required=True)
+    p.add_argument("--expect-epoch", type=int, default=None)
+    p.add_argument("--lease", type=int, default=86400)
+    p.add_argument("--note", default="")
+    p.add_argument("--force-owner", action="store_true")
+
+    p = sub.add_parser("baton-heartbeat")
+    p.add_argument("--actor", required=True)
+    p.add_argument("--epoch", type=int, required=True)
+    p.add_argument("--lease", type=int, default=86400)
+    p.add_argument("--checkpoint", default=None)
+
+    p = sub.add_parser("lock-acquire")
+    p.add_argument("--key", required=True)
+    p.add_argument("--type", choices=("task", "resource"), required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--project", default="example")
+    p.add_argument("--epoch", type=int, default=None)
+    p.add_argument("--lease", type=int, default=1800)
+    p.add_argument("--purpose", default="")
+
+    p = sub.add_parser("lock-heartbeat")
+    p.add_argument("--key", required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--lease", type=int, default=1800)
+
+    p = sub.add_parser("lock-release")
+    p.add_argument("--key", required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--force", action="store_true")
+
+    p = sub.add_parser("agent-set")
+    p.add_argument("--agent", required=True)
+    p.add_argument("--primary-role", default=None)
+    p.add_argument("--role", default=None)
+    p.add_argument("--availability", default=None)
+    p.add_argument("--task", default=None)
+    p.add_argument("--dual-task", default=None)
+    p.add_argument("--reset-eta", default=None)
+    p.add_argument("--actor", default="system")
+
+    p = sub.add_parser("task-upsert")
+    p.add_argument("--id", required=True)
+    p.add_argument("--project", required=True)
+    p.add_argument("--title", required=True)
+    p.add_argument("--status", required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--epoch", type=int, required=True)
+    p.add_argument("--owner", default="")
+    p.add_argument("--qa", default="")
+    p.add_argument("--priority", default="P2")
+    p.add_argument("--checkpoint", default="")
+    p.add_argument("--trivial", action="store_true")
+
+    p = sub.add_parser("checkpoint")
+    p.add_argument("--id", required=True)
+    p.add_argument("--actor", required=True)
+    p.add_argument("--text", required=True)
+
+    args = ap.parse_args()
+    if args.cmd == "self-test":
+        cmd_self_test(os.path.abspath(__file__), args.daemon_bin)
+        return
+
+    payload = {k: v for k, v in vars(args).items() if k not in ("cmd", "socket", "daemon_bin")}
+    resp = send_rpc(args.socket, args.cmd, payload)
+    print(json.dumps(resp, ensure_ascii=False))
+    if not resp.get("ok"):
+        sys.exit(3 if resp.get("error") == "SERVICE_UNAVAILABLE" else 2)
+
+
+if __name__ == "__main__":
+    main()
