@@ -552,37 +552,56 @@ def main() -> None:
     uid = os.geteuid()
     if uid == 0 or uid != os.getuid() or not sys.platform.startswith("linux"):
         ap.error("requires Linux and a non-root, non-setuid account")
-    d = Path(args.state_dir).expanduser().absolute()
     try:
-        d = Path.home().resolve() / d.relative_to(Path.home())
-    except ValueError:
-        pass
-    if d.resolve() != d or any(part == ".." for part in d.parts):
-        ap.error("state directory cannot be a symlink or contain traversal")
+        try:
+            d = Path(args.state_dir).expanduser().absolute()
+        except RuntimeError:
+            ap.error("cannot prepare state directory; check the home directory")
+        try:
+            d = Path.home().resolve() / d.relative_to(Path.home())
+        except ValueError:
+            pass
+        try:
+            resolved = d.resolve()
+        except RuntimeError:  # pathlib reports a symlink loop on older Python versions.
+            ap.error("state directory cannot be a symlink or contain traversal")
+        if resolved != d or any(part == ".." for part in d.parts):
+            ap.error("state directory cannot be a symlink or contain traversal")
+        try:
+            d.mkdir(mode=0o700, parents=True)
+        except FileExistsError:
+            pass
+        else:
+            # Some filesystems inherit directory ACLs despite the requested creation mode.
+            d.chmod(0o700)
+        info = d.lstat()
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != uid:
+            ap.error("state directory must be a private directory you own (0700)")
+        db = d / "coordination.db"
+        marker = d / ".zp9-coord-state-v1"
+        if not marker.exists():
+            if any(d.iterdir()):
+                ap.error("refusing to initialize non-empty unmarked directory")
+            with marker.open("x", encoding="ascii") as marker_file:
+                marker_file.write("zp9-coord-v1\n")
+        try:
+            valid_marker = (not marker.is_symlink() and marker.is_file()
+                            and marker.read_text(encoding="ascii") == "zp9-coord-v1\n")
+        except UnicodeError:
+            valid_marker = False
+        if not valid_marker:
+            ap.error("invalid state directory marker")
+        sock_path = d / "coord.sock"
+        if os.path.lexists(str(sock_path)):
+            ap.error("socket path already exists; refusing to replace another instance")
+        shared = d / "exports"
+    except OSError:
+        ap.error("cannot prepare state directory; check its parent, ownership and permissions")
     try:
-        d.mkdir(mode=0o700, parents=True)
-    except FileExistsError:
-        pass
-    else:
-        # Some filesystems inherit directory ACLs despite the requested creation mode.
-        d.chmod(0o700)
-    info = d.lstat()
-    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != uid:
-        ap.error("state directory must be a private directory you own (0700)")
-    db = d / "coordination.db"
-    marker = d / ".zp9-coord-state-v1"
-    if not marker.exists():
-        if any(d.iterdir()):
-            ap.error("refusing to initialize non-empty unmarked directory")
-        with marker.open("x", encoding="ascii") as marker_file:
-            marker_file.write("zp9-coord-v1\n")
-    if marker.is_symlink() or not marker.is_file() or marker.read_text(encoding="ascii") != "zp9-coord-v1\n":
-        ap.error("invalid state directory marker")
-    sock_path = d / "coord.sock"
-    if os.path.lexists(str(sock_path)):
-        ap.error("socket path already exists; refusing to replace another instance")
-    shared = d / "exports"
-    srv = CoordServer(str(sock_path), str(db), str(shared), frozenset((uid,)))
+        srv = CoordServer(str(sock_path), str(db), str(shared), frozenset((uid,)))
+    except OSError:
+        # Do not print raw OS errors or unlink a path we may not own.
+        ap.error("cannot create or bind Unix socket; check AF_UNIX support, permissions and path length")
     os.chmod(sock_path, 0o600)
     # Bind exclusively before opening any persistent coordinator state.
     try:

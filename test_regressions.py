@@ -180,6 +180,75 @@ class SocketTests(unittest.TestCase):
                                      str(Path(scratch) / "DO_NOT_ECHO"), "status"])
 
 
+
+class StartupTests(unittest.TestCase):
+    """Startup diagnostics must not dump local pathnames or child stderr."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="zp9-startup-")
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name) / "DO_NOT_ECHO"
+        self.daemon = str(HERE / "zp9_coord_daemon.py")
+
+    def assert_diagnostic(self, args, message, code=2):
+        result = subprocess.run([sys.executable, "-I", "-B"] + args,
+                                capture_output=True, text=True, timeout=12)
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertIn(message, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertNotIn("DO_NOT_ECHO", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_non_directory_parent(self):
+        self.state.write_text("keep")
+        self.assert_diagnostic([self.daemon, "--state-dir", str(self.state / "child")],
+                               "cannot prepare state directory")
+        self.assertEqual(self.state.read_text(), "keep")
+
+    def test_invalid_marker_encoding(self):
+        self.state.mkdir(mode=0o700)
+        marker = self.state / ".zp9-coord-state-v1"
+        marker.write_bytes(b"\xff")
+        self.assert_diagnostic([self.daemon, "--state-dir", str(self.state)],
+                               "invalid state directory marker")
+        self.assertEqual(marker.read_bytes(), b"\xff")
+        self.assertFalse((self.state / "coordination.db").exists())
+
+    def test_socket_creation_denied(self):
+        self.state.mkdir(mode=0o700)
+        scenario = (
+            "import runpy,sys,socket; from unittest.mock import patch; "
+            "tool=sys.argv[1]; sys.argv=[tool,'--state-dir',sys.argv[2]]; "
+            "ctx=patch.object(socket,'socket',side_effect=PermissionError('DO_NOT_ECHO')); "
+            "ctx.start(); runpy.run_path(tool,run_name='__main__')"
+        )
+        self.assert_diagnostic(["-c", scenario, self.daemon, str(self.state)],
+                               "cannot create or bind Unix socket")
+        self.assertFalse((self.state / "coordination.db").exists())
+        self.assertFalse((self.state / "coord.sock").exists())
+
+    def test_existing_socket_path_not_replaced(self):
+        self.state.mkdir(mode=0o700)
+        (self.state / ".zp9-coord-state-v1").write_text("zp9-coord-v1\n")
+        existing = self.state / "coord.sock"
+        existing.write_text("keep")
+        self.assert_diagnostic([self.daemon, "--state-dir", str(self.state)],
+                               "socket path already exists")
+        self.assertEqual(existing.read_text(), "keep")
+        self.assertFalse((self.state / "coordination.db").exists())
+
+    def test_self_test_reports_early_daemon_exit(self):
+        fake = self.state.with_suffix(".py")
+        fake.write_text("import sys\nprint('DO_NOT_ECHO', file=sys.stderr)\nsys.exit(2)\n")
+        self.assert_diagnostic([str(HERE / "zp9-coord"), "--daemon-bin", str(fake), "self-test"],
+                               "self-test daemon exited before socket was ready", code=1)
+
+    def test_self_test_reports_startup_timeout(self):
+        fake = self.state.with_suffix(".py")
+        fake.write_text("import time\ntime.sleep(60)\n")
+        self.assert_diagnostic([str(HERE / "zp9-coord"), "--daemon-bin", str(fake), "self-test"],
+                               "self-test daemon socket not ready", code=1)
+
+
 if __name__ == "__main__":
     if os.getuid() == 0 or os.getuid() != os.geteuid():
         raise SystemExit("Run the regression suite as an ordinary Linux user.")

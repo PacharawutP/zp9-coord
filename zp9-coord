@@ -76,10 +76,15 @@ def cmd_self_test(cli_path: str, daemon_path: str) -> None:
         )
         try:
             for _ in range(40):
+                if proc.poll() is not None:
+                    raise SystemExit("self-test daemon exited before socket was ready; "
+                                     "check Linux AF_UNIX support and temporary directory permissions")
                 if os.path.exists(sock):
                     break
                 time.sleep(0.1)
-            assert os.path.exists(sock), "Temp daemon socket did not appear"
+            else:
+                raise SystemExit("self-test daemon socket not ready; "
+                                 "check Linux AF_UNIX support and temporary directory permissions")
 
             base = [sys.executable, "-I", "-B", cli_path, "--socket", sock]
 
@@ -143,9 +148,10 @@ def cmd_self_test(cli_path: str, daemon_path: str) -> None:
         finally:
             proc.terminate()
             try:
-                proc.wait(timeout=5)
-            except Exception:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.communicate()
 
     print(json.dumps({"ok": True, "self_test": "ALL_PASSED", "results": results}, ensure_ascii=False))
 

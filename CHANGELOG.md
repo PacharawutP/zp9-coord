@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Report expected state-directory filesystem, malformed marker and Unix-socket bind failures with actionable, path-free diagnostics.
+- Detect early self-test daemon exit and startup timeout without a traceback; preserve the refusal to overwrite existing socket paths.
+- Add isolated startup regression tests and recovery guidance.
+
 ## v0.1.0 — 2026-12-21
 
 Initial public release of the local Linux task and resource coordinator.
